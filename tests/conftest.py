@@ -41,6 +41,11 @@ def warm_up():
                 if not isinstance(langs, list):
                     pytest.fail(f"{url}/languages did not return a list; is this LibreTranslate?")
                 break
+            if 400 <= r.status_code < 500:
+                pytest.fail(
+                    f"{url}/languages returned HTTP {r.status_code}; "
+                    "is LT_BASE_URL pointing at LibreTranslate?"
+                )
             last_error = f"HTTP {r.status_code}"
         except requests.RequestException as exc:
             last_error = str(exc)
@@ -62,6 +67,17 @@ def warm_up():
                 )
                 if r.status_code == 200:
                     break
+                if 400 <= r.status_code < 500:
+                    hint = (
+                        "; LT_API_KEY looks stale, re-run "
+                        "`python scripts/provision_keys.py`"
+                        if r.status_code == 403
+                        else ""
+                    )
+                    pytest.fail(
+                        f"Warm-up translate to {url}/translate returned "
+                        f"HTTP {r.status_code}{hint}"
+                    )
                 last_error = f"HTTP {r.status_code}"
             except requests.RequestException as exc:
                 last_error = str(exc)
