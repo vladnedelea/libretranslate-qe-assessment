@@ -1,0 +1,30 @@
+# Based on upstream LibreTranslate/LibreTranslate docker-compose.yml (main),
+# with the API-key and model-cache sections enabled.
+services:
+  libretranslate:
+    container_name: libretranslate
+    image: libretranslate/libretranslate:latest
+    ports:
+      # Host 5050 -> container 5000 (5000 is often taken by AirPlay on macOS)
+      - "5050:5000"
+    restart: unless-stopped
+    healthcheck:
+      test: ['CMD-SHELL', './venv/bin/python scripts/healthcheck.py']
+      interval: 10s
+      timeout: 4s
+      retries: 4
+      start_period: 5s
+    environment:
+      - LT_LOAD_ONLY=en,es          # keep the model download small
+      - LT_CHAR_LIMIT=500           # payload boundary under test
+      - LT_API_KEYS=true            # enable per-key auth/limits
+      - LT_API_KEYS_DB_PATH=/app/db/api_keys.db
+    volumes:
+      # API keys DB, as upstream does it (never committed to git)
+      - libretranslate_api_keys:/app/db
+      # Downloaded models survive restarts
+      - libretranslate_models:/home/libretranslate/.local:rw
+
+volumes:
+  libretranslate_api_keys:
+  libretranslate_models:
