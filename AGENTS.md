@@ -27,7 +27,7 @@ multi-tenant translation gateway. Read `README.md` for context and findings.
 ## Run it
 ```bash
 docker compose up -d                         # first start downloads models (minutes)
-python -m venv .venv                         # then .venv/bin/pip (bash) or .venv\Scripts\pip (PowerShell)
+python3 -m venv .venv                        # then .venv/bin/pip (bash) or .venv\Scripts\pip (PowerShell)
 .venv/bin/pip install -r requirements.txt
 .venv/bin/python scripts/provision_keys.py   # writes .env with two tenant keys
 .venv/bin/pytest -v                          # expected: 13 passed, 2 xfailed

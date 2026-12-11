@@ -1,6 +1,7 @@
 """Per-tenant character limits driven by the key's tier."""
 from schemas import ERROR_SCHEMA, SUCCESS_SCHEMA, assert_schema
 
+# Must match --char-limit for the low-tier key in scripts/provision_keys.py.
 LOW_TIER_LIMIT = 100
 
 

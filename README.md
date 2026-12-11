@@ -82,9 +82,9 @@ Observed live against v1.10.0; code references are to `libretranslate/app.py` in
 | F4 | Char limit is per text, not per request: `q=[500 chars]×3` → 200. | A tenant multiplies payload by batch size unless `LT_BATCH_LIMIT` is set. | xfail `test_batch_cannot_exceed_char_budget` |
 | F5 | Per-key `--char-limit` overrides the global limit: low-tier key at 101 → 400, default key at 101 → 200. | Tenant tiers work. | `test_tenant_limits.py` |
 | F6 | The translation-cache lookup runs **before** the char-limit check (cache is off by default). | Possible limit bypass when caching is enabled; worth a test with cache on. | Not tested |
-| F7 | The container healthcheck reported *healthy* while model download had failed and the worker crashed (`IndexError` in `create_app`, no languages loaded). | Liveness ≠ readiness — a k8s probe copied from this would route traffic to a broken pod. | Warm-up fixture checks `/languages` and a real translate |
-| F8 | In `access_check`, `flood.report(...)` sits after `abort(...)` and is unreachable. | Missing-key abuse never counts toward the flood/ban counter. | Not tested (code reading) |
-| F9 | Rate limits use flask-limiter with `LT_REQ_LIMIT_STORAGE` defaulting to `memory://`; the API-keys DB is a local SQLite file unless `LT_API_KEYS_REMOTE` is used. | Behind a load balancer, limits and keys are **per pod**. | Not tested (single replica) |
+| F7 | The container healthcheck reported *healthy* while model download had failed and the worker crashed (`IndexError` in `create_app`, no languages loaded). Cause: `scripts/healthcheck.py` exits 0 while `/tmp/booting.flag` exists, and `/health` returns `{"status": "ok"}` without checking that models are loaded. | Liveness ≠ readiness — a k8s probe copied from this would route traffic to a broken pod. | Warm-up fixture checks `/languages` and a real translate |
+| F8 | In `access_check`, `flood.report(...)` sits after `abort(...)` and is unreachable. | Missing-key abuse never counts toward the flood/ban counter. Only matters when flood protection is on (`LT_REQ_FLOOD_THRESHOLD > 0`; off by default). | Not tested (code reading) |
+| F9 | Rate limits use flask-limiter with `LT_REQ_LIMIT_STORAGE` defaulting to `memory://`; flood/ban counters and the translation cache use `LT_SHARED_STORAGE`, also `memory://`; the API-keys DB is a local SQLite file unless `LT_API_KEYS_REMOTE` is used. The image runs gunicorn with `--workers $LT_THREADS` (default 4). | In-memory limits and bans are **per gunicorn worker process**; the keys DB is per pod. | Not tested (single replica) |
 
 ## Decision log
 
@@ -117,12 +117,14 @@ pre-seeded into the volume. None of that is needed on a normal machine.
 
 ### Production deployment (Kubernetes, multiple replicas)
 
-The core problem: LibreTranslate keeps its guardrail state **inside the process** (F9).
-Scaled to N replicas unchanged, a 60 req/min key effectively gets N×60, and a key created
-with `ltmanage` exists only on the pod whose SQLite file it landed in.
+The core problem: LibreTranslate keeps its guardrail state **inside each gunicorn worker
+process** (F9). Each pod runs `LT_THREADS` workers (default 4), so scaled to N replicas
+unchanged, a 60 req/min key gets up to N × `LT_THREADS` × 60, and a key created with
+`ltmanage` exists only on the pod whose SQLite file it landed in.
 
 - **Shared state.** Rate-limit counters: set `LT_REQ_LIMIT_STORAGE=redis://…` (flask-limiter
-  supports it) on a managed Redis. Keys: don't use the per-pod SQLite file — either
+  supports it) and `LT_SHARED_STORAGE=redis://…` (flood/ban counters and the translation
+  cache) on a managed Redis. Keys: don't use the per-pod SQLite file — either
   `LT_API_KEYS_REMOTE` pointing at a key-validation service, or (my preference) move
   authentication and quotas to the gateway layer (API gateway / Envoy / Kong in front)
   so LibreTranslate becomes a stateless, internal-only worker. Then there's one source of
@@ -131,6 +133,10 @@ with `ltmanage` exists only on the pod whose SQLite file it landed in.
   is not an identity; internal UIs get their own key via a backend. Set `LT_BATCH_LIMIT`
   (F4) so per-request cost is bounded. Track F8 upstream: until fixed, missing-key floods
   aren't banned, so rely on gateway-level rate limiting for unauthenticated traffic.
+- **Client IP behind the ingress.** Keyless rate limits and flood bans are keyed by client
+  IP. Without `LT_TRUST_FORWARDED_FOR=true` (and an ingress that sets `X-Forwarded-For`)
+  every caller looks like the ingress IP: one abuser can get the ingress IP banned and
+  everyone receives 403 (when `LT_REQ_FLOOD_THRESHOLD > 0`).
 - **Model initialisation.** Don't download models at pod start: N replicas × a
   multi-minute download from the internet, on every reschedule, is slow and a supply-chain
   risk. Bake the required languages into a versioned image (or a read-only PVC populated
@@ -158,11 +164,13 @@ with `ltmanage` exists only on the pod whose SQLite file it landed in.
 **Add a stable, machine-readable error code to every error response**, e.g.
 `{"error": "<localized message>", "code": "CHAR_LIMIT_EXCEEDED"}`.
 
-Why: today every guardrail failure is `400 {"error": str}` — missing key, over the char
-limit, empty text, bad JSON and unsupported language are indistinguishable without parsing
-localized prose (which this suite deliberately doesn't). So `test_over_char_limit_rejected`
-would still pass if the 400 actually came from a mis-provisioned key; the test proves
-"rejected", not "rejected *for the right reason*". With a code, each negative test asserts
+Why: today most guardrail failures are `400 {"error": str}` (invalid key and bans are
+403, rate limiting is 429) — missing key, over the char limit, empty text, bad JSON and
+unsupported language are indistinguishable without parsing localized prose (which this
+suite deliberately doesn't). Example: `test_invalid_json_rejected` sends no key. Today its
+400 comes from the JSON parse error (the key lookup in `access_check` parses the body
+first), but if parsing became lenient, the missing-key 400 would still make it pass; the
+test proves "rejected", not "rejected *for the right reason*". With a code, each negative test asserts
 the exact guardrail that fired, schemas can enumerate allowed codes, F2-style status
 changes become a non-breaking migration, and the same codes become metrics/alert labels in
 production (rejections by reason per tenant). It is small (one error handler plus a code at
@@ -196,15 +204,19 @@ multiple replicas, real payload sizes, concurrency, or more languages. I'd look,
 1. **Ingress / gateway access logs** for the 500s, grouped by **upstream pod**, path,
    tenant/key, request size and latency. One pod → bad pod (e.g. F7: "healthy" but no
    models, `IndexError`). All pods, large or batched requests → resource issue (F4 lets a
-   batch be N× the char limit). Long latency just before the 500 → worker timeout.
-   Status code split also matters: a gateway 502/504 is not an app 500.
+   batch be N× the char limit). Group by **response body** too: the app's own 500 is
+   `{"error": "Cannot translate text: <exception>"}`, which names the failure directly.
+   Split by status: a worker that is SIGKILLed (e.g. OOM) shows up as **502** at the
+   ingress, not 500, and 504 means an ingress timeout.
 2. **Kubernetes events and pod status** for those pods: restarts, `OOMKilled`, failed
    probes, evictions, recent rollouts or node changes around the timestamps.
 3. **Application logs (stderr) for the same window**: Python tracebacks and gunicorn
-   `WORKER TIMEOUT` / worker restarts, correlated by timestamp (add a request ID at the
+   worker restarts. Workers are recycled every 250 requests (`--max-requests 250`) and
+   reload models on restart — a classic intermittent suspect. Gunicorn's `WORKER TIMEOUT`
+   is unlikely first: `LT_TIMEOUT` defaults to 2400 s. Correlate by timestamp (add a request ID at the
    gateway and log it in the app if it isn't there already).
 4. **Per-pod metrics**: memory vs limit, CPU throttling, in-flight requests — a slow
-   ramp to the memory limit followed by a 500 burst points at OOM under concurrency.
+   ramp to the memory limit followed by a 502/500 burst points at OOM under concurrency.
 
 Then reproduce in staging with the production replica count and a recorded payload-size
 distribution, and turn the cause into a test (e.g. a concurrency or large-batch case)
