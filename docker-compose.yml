@@ -19,6 +19,9 @@ services:
       - LT_CHAR_LIMIT=500           # payload boundary under test
       - LT_API_KEYS=true            # enable per-key auth/limits
       - LT_API_KEYS_DB_PATH=/app/db/api_keys.db
+      # Keyless requests are rejected unless Origin matches this regex
+      # (models a first-party internal UI; note Origin is client-controlled)
+      - LT_REQUIRE_API_KEY_ORIGIN=^https://translate\.internal\.example$
     volumes:
       # API keys DB, as upstream does it (never committed to git)
       - libretranslate_api_keys:/app/db
